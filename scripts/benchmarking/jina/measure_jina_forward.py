@@ -22,8 +22,9 @@ root, in the serving environment:
 What is timed (all on the real checkpoint, float32 params, like the server):
 
 * ``forward``: the jitted model forward (embeddings + encoder) of one engine
-  step, dispatch to `block_until_ready`, for 1x1024, 2x1024 packed and 1x2048
-  tokens. Paths: the encoder megakernel (each kernel version available at
+  step, dispatch to `block_until_ready`, for 1x1024, 2x1024 packed, 1x2048,
+  4x2048, 8x2048 and 16x2048 tokens. Paths: the encoder megakernel (each kernel
+  version available at
   this commit, `JINA_BERT_MEGAKERNEL_VERSION`) and the per-layer XLA path
   (`USE_JINA_BERT_MEGAKERNEL=0`), each at matmul precision ``default`` and
   ``highest``. For the XLA path, ``highest`` means
@@ -66,6 +67,9 @@ CASES = {  # name -> (seq_lens, padded step size as the runner buckets it)
     "1x1024": ([1024], 1024),
     "2x1024": ([1024, 1024], 2048),
     "1x2048": ([2048], 2048),
+    "4x2048": ([2048] * 4, 8192),
+    "8x2048": ([2048] * 8, 16384),
+    "16x2048": ([2048] * 16, 32768),
 }
 
 
@@ -118,6 +122,7 @@ class _VllmConfig:
         from vllm.config import ModelConfig
         self.model_config = ModelConfig(MODEL_ID,
                                         runner="pooling",
+                                        max_model_len=2048,
                                         trust_remote_code=True)
         self.model_config.dtype = jnp.float32
         self.load_config = MagicMock()
@@ -380,7 +385,17 @@ def main():
                         with make_ctx():
                             return forward(ids, md).block_until_ready()
 
-                    stats = _timed(run_forward, args.runs, args.warmup)
+                    try:
+                        stats = _timed(run_forward, args.runs, args.warmup)
+                    except Exception as exc:  # e.g. XLA OOM on 16x2048 dense bias
+                        row = dict(label,
+                                   case=case,
+                                   num_tokens=num_tokens,
+                                   seq_lens=seq_lens,
+                                   error=str(exc))
+                        results.append(row)
+                        print(json.dumps(row), flush=True)
+                        continue
                     row = dict(label,
                                case=case,
                                num_tokens=num_tokens,

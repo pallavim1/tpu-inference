@@ -31,6 +31,9 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
+from jax.sharding import Mesh
+
+from tpu_inference.kernels.jina_bert_megakernel import chunked
 from tpu_inference.kernels.jina_bert_megakernel import kernel as mk
 from tpu_inference.kernels.jina_bert_megakernel import kernel_v2 as mk_v2
 from tpu_inference.kernels.jina_bert_megakernel import reference as ref
@@ -99,6 +102,37 @@ def _errors(got, want, seq_lens):
     return float(np.max(np.abs(g - w))), float(cos.min()), float(min(pooled))
 
 
+def _reference_encoder(x, seq_lens, layers, *, alibi_slopes, mxu_dtype=None):
+    """Dense reference; evaluates per request for T > 4096 to bound HBM use.
+
+    Requests never attend to each other in `reference_jina_bert_encoder`, so
+    per-request evaluation is mathematically identical to a full [H, T, T]
+    call without materializing a multi-GiB attention matrix at 8K/16K tokens.
+    """
+    num_tokens = x.shape[0]
+    if num_tokens <= 4096:
+        return ref.reference_jina_bert_encoder(x,
+                                               seq_lens,
+                                               layers,
+                                               alibi_slopes=alibi_slopes,
+                                               mxu_dtype=mxu_dtype)
+    lens = _effective_lens(np.asarray(seq_lens), num_tokens)
+    parts, off = [], 0
+    for n in lens:
+        if n > 0:
+            y = ref.reference_jina_bert_encoder(
+                x[off:off + n],
+                jnp.array([n], jnp.int32),
+                layers,
+                alibi_slopes=alibi_slopes,
+                mxu_dtype=mxu_dtype)
+            parts.append(y)
+            off += n
+    if off < num_tokens:
+        parts.append(jnp.zeros((num_tokens - off, x.shape[1]), jnp.float32))
+    return jnp.concatenate(parts, axis=0)
+
+
 def _on_tpu() -> bool:
     return jax.devices()[0].platform == "tpu"
 
@@ -117,9 +151,10 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
     # Validation.
 
     def test_rejects_more_than_max_tokens(self):
+        self.assertEqual(mk.MAX_TOKENS, mk.MAX_TOKENS_PER_CALL)
         packed = self._packed("default")
-        x = jnp.zeros((mk.MAX_TOKENS + 1, D), jnp.float32)
-        seq_lens = jnp.array([mk.MAX_TOKENS + 1], jnp.int32)
+        x = jnp.zeros((mk.MAX_TOKENS_PER_CALL + 1, D), jnp.float32)
+        seq_lens = jnp.array([mk.MAX_TOKENS_PER_CALL + 1], jnp.int32)
         with self.assertRaisesRegex(ValueError, "at most 2048 tokens"):
             mk.jina_bert_encoder_megakernel(x,
                                             seq_lens,
@@ -130,7 +165,7 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
             jax.jit(lambda x, s: mk.jina_bert_encoder_megakernel(
                 x, s, packed, alibi_slopes=SLOPES))(x, seq_lens)
         # The limit itself is accepted.
-        mk._check_inputs(x[:mk.MAX_TOKENS], seq_lens, packed, SLOPES,
+        mk._check_inputs(x[:mk.MAX_TOKENS_PER_CALL], seq_lens, packed, SLOPES,
                          "default", None)
 
     def test_rejects_malformed_inputs(self):
@@ -383,6 +418,375 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
             if interpret:
                 pltpu.reset_tpu_interpret_mode_state()
         self.assertEqual(got.shape, (32, D))
+
+    # ------------------------------------------------------------------
+    # Chunked megakernel.
+
+    @parameterized.named_parameters([
+        (f"{name}_{version}", seq_lens, num_tokens, tile, interpretable,
+         version)
+        for name, seq_lens, num_tokens, tile, interpretable in (
+            ("short", [5], 16, None, True),
+            ("unused_slots", [3, 0, 9, 1], 16, None, True),
+            ("three_seqs_tile128", [130, 70, 40], 256, 128, True),
+            ("len2048", [2048], 2048, None, False),
+            ("len1009_len1000", [1009, 1000], 2048, None, False),
+        ) for version in mk.KERNEL_VERSIONS
+    ])
+    def test_chunked_equals_single_call_at_or_below_limit(
+            self, seq_lens, num_tokens, tile, interpretable, version):
+        interpret = not _on_tpu()
+        if interpret and not interpretable:
+            self.skipTest("Large case: TPU only.")
+        x = jax.random.normal(jax.random.key(num_tokens + 11), (num_tokens, D),
+                              jnp.float32)
+        sl = jnp.array(seq_lens, jnp.int32)
+        packed = self._packed("default")
+        try:
+            single = np.asarray(
+                mk.jina_bert_encoder_megakernel(x,
+                                                sl,
+                                                packed,
+                                                alibi_slopes=SLOPES,
+                                                precision="default",
+                                                tile=tile,
+                                                interpret=interpret,
+                                                version=version))
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+            got = np.asarray(
+                chunked.jina_bert_encoder_megakernel_chunked(
+                    x,
+                    sl,
+                    packed,
+                    alibi_slopes=SLOPES,
+                    precision="default",
+                    tile=tile,
+                    interpret=interpret,
+                    version=version))
+        finally:
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+        total = sum(_effective_lens(seq_lens, num_tokens))
+        np.testing.assert_array_equal(got[:total], single[:total])
+
+    @parameterized.named_parameters([
+        (f"{name}_{precision}_{version}", seq_lens, num_tokens, chunk_size,
+         tile, interpretable, precision, version)
+        for name, seq_lens, num_tokens, chunk_size, tile, interpretable in (
+            # CPU-interpretable small-chunk cases (chunk_size=256).
+            ("cpu_mixed_empty_chunk", [256, 129, 0, 17, 1, 0], 512, 256, 128,
+             True),
+            ("cpu_worst_case_chunks", [129, 129, 129], 512, 256, 256, True),
+            ("cpu_single_active_chunk", [100, 50, 0, 0], 512, 256, 128, True),
+            # Full-size 2048-token chunk cases (TPU only).
+            ("tpu_4k_mixed_empty", [2048, 1025, 17, 1, 0, 0], 4096, 2048, None,
+             False),
+            ("tpu_4k_worst_case", [1025, 1025, 1025, 0], 4096, 2048, None,
+             False),
+            ("tpu_8k_4x2048", [2048] * 4, 8192, 2048, None, False),
+            ("tpu_8k_mixed", [2048, 1025, 1025, 17, 1, 2048, 0, 0], 8192, 2048,
+             None, False),
+            ("tpu_16k_8x2048", [2048] * 8, 16384, 2048, None, False),
+            ("tpu_16k_mixed_empty",
+             [2048, 1025, 17, 1, 2048, 1025, 1025, 2048, 17, 1, 0, 0], 16384,
+             2048, None, False),
+            ("tpu_16k_worst_case", [1025] * 15, 16384, 2048, None, False),
+        ) for precision in mk.PRECISIONS for version in mk.KERNEL_VERSIONS
+    ])
+    def test_chunked_matches_reference(self, seq_lens, num_tokens, chunk_size,
+                                       tile, interpretable, precision,
+                                       version):
+        interpret = not _on_tpu()
+        if interpret and not interpretable:
+            self.skipTest("Large chunked case: TPU only.")
+        x = jax.random.normal(jax.random.key(num_tokens + chunk_size),
+                              (num_tokens, D), jnp.float32)
+        sl = jnp.array(seq_lens, jnp.int32)
+        try:
+            got = chunked.jina_bert_encoder_megakernel_chunked(
+                x,
+                sl,
+                self._packed(precision),
+                alibi_slopes=SLOPES,
+                precision=precision,
+                tile=tile,
+                interpret=interpret,
+                version=version,
+                chunk_size=chunk_size)
+            got = np.asarray(got)
+        finally:
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+        self.assertEqual(got.shape, (num_tokens, D))
+        total = sum(_effective_lens(seq_lens, num_tokens))
+        self.assertTrue(np.all(np.isfinite(got[:total])))
+        if total < num_tokens:
+            np.testing.assert_array_equal(got[total:], 0.0)
+        want32 = _reference_encoder(x, sl, self.layers, alibi_slopes=SLOPES)
+        max_abs, cos, pooled = _errors(got, want32, seq_lens)
+        print(f"{self._testMethodName}: vs fp32 reference: max_abs="
+              f"{max_abs:.3e} min_token_cos={cos:.7f} "
+              f"min_pooled_cos={pooled:.8f}")
+        if precision == "highest":
+            self.assertLess(max_abs, 2e-3)
+            self.assertGreater(cos, 0.99999)
+        else:
+            want16 = _reference_encoder(x,
+                                        sl,
+                                        self.layers,
+                                        alibi_slopes=SLOPES,
+                                        mxu_dtype=jnp.bfloat16)
+            _, cos16, pooled16 = _errors(got, want16, seq_lens)
+            self.assertGreater(cos16, 0.9995)
+            self.assertGreater(pooled16, 0.9999)
+            self.assertGreater(cos, 0.999)
+            self.assertGreater(pooled, 0.9995)
+
+    @parameterized.parameters(*mk.KERNEL_VERSIONS)
+    def test_chunked_no_real_tokens(self, version):
+        x = jnp.ones((512, D), jnp.float32)
+        interpret = not _on_tpu()
+        try:
+            got = np.asarray(
+                chunked.jina_bert_encoder_megakernel_chunked(
+                    x,
+                    jnp.zeros((4, ), jnp.int32),
+                    self._packed("default"),
+                    alibi_slopes=SLOPES,
+                    tile=128,
+                    interpret=interpret,
+                    version=version,
+                    chunk_size=256))
+        finally:
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+        self.assertEqual(got.shape, (512, D))
+        np.testing.assert_array_equal(got, 0.0)
+
+    def test_chunked_jit_and_shard_map(self):
+        x = jax.random.normal(jax.random.key(99), (512, D), jnp.float32)
+        sl = jnp.array([256, 129, 17, 1, 0], jnp.int32)
+        packed = self._packed("highest")
+        interpret = not _on_tpu()
+        devices = np.array(jax.local_devices()[:1]).reshape((1, 1, 1, 1))
+        mesh = Mesh(devices, axis_names=("data", "attn_dp", "expert", "model"))
+        try:
+            direct = np.asarray(
+                chunked.jina_bert_encoder_megakernel_chunked(
+                    x,
+                    sl,
+                    packed,
+                    alibi_slopes=SLOPES,
+                    precision="highest",
+                    tile=128,
+                    interpret=interpret,
+                    version="v2",
+                    chunk_size=256))
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+            with jax.set_mesh(mesh):
+                sharded = np.asarray(
+                    jax.jit(lambda x_in, s_in: chunked.
+                            jina_bert_encoder_megakernel_chunked(
+                                x_in,
+                                s_in,
+                                packed,
+                                alibi_slopes=SLOPES,
+                                precision="highest",
+                                mesh=mesh,
+                                tile=128,
+                                interpret=interpret,
+                                version="v2",
+                                chunk_size=256))(x, sl))
+        finally:
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+        np.testing.assert_array_equal(sharded, direct)
+
+    def test_chunked_rejects_invalid_chunk_size_and_oversized_request(self):
+        packed = self._packed("default")
+        x = jnp.zeros((512, D), jnp.float32)
+        with self.assertRaisesRegex(ValueError, "chunk_size"):
+            chunked.jina_bert_encoder_megakernel_chunked(
+                x,
+                jnp.array([128], jnp.int32),
+                packed,
+                alibi_slopes=SLOPES,
+                chunk_size=0)
+        with self.assertRaisesRegex(ValueError, "chunk_size"):
+            chunked.jina_bert_encoder_megakernel_chunked(
+                x,
+                jnp.array([128], jnp.int32),
+                packed,
+                alibi_slopes=SLOPES,
+                chunk_size=mk.MAX_TOKENS_PER_CALL + 1)
+        with self.assertRaisesRegex(ValueError, "Each request must be at most"):
+            chunked.jina_bert_encoder_megakernel_chunked(
+                x,
+                jnp.array([257, 10], jnp.int32),
+                packed,
+                alibi_slopes=SLOPES,
+                chunk_size=256)
+
+
+class JinaBertChunkPlannerTest(jtu.JaxTestCase):
+
+    def test_num_chunks_for_step(self):
+        self.assertEqual(chunked.num_chunks_for_step(2048, 256, 2048), 1)
+        self.assertEqual(chunked.num_chunks_for_step(4096, 256, 2048), 3)
+        self.assertEqual(chunked.num_chunks_for_step(8192, 256, 2048), 7)
+        self.assertEqual(chunked.num_chunks_for_step(16384, 256, 2048), 15)
+        self.assertEqual(chunked.num_chunks_for_step(32768, 256, 2048), 31)
+        # Capped by max_num_seqs when fewer request slots exist.
+        self.assertEqual(chunked.num_chunks_for_step(16384, 8, 2048), 8)
+        self.assertEqual(chunked.num_chunks_for_step(16384, 0, 2048), 0)
+        with self.assertRaises(ValueError):
+            chunked.num_chunks_for_step(2048, 8, 0)
+
+    def _assert_plan_valid(self, seq_lens, num_tokens, chunk_size):
+        sl = jnp.array(seq_lens, jnp.int32)
+        plan = chunked.plan_chunks(sl, num_tokens, chunk_size=chunk_size)
+        # Must also trace cleanly under jax.jit and agree identically.
+        jitted = jax.jit(lambda s: chunked.plan_chunks(
+            s, num_tokens, chunk_size=chunk_size))(sl)
+        np.testing.assert_array_equal(plan.token_dest, jitted.token_dest)
+        np.testing.assert_array_equal(plan.chunk_seq_lens,
+                                      jitted.chunk_seq_lens)
+        self.assertEqual(int(plan.num_active_chunks),
+                         int(jitted.num_active_chunks))
+
+        k = chunked.num_chunks_for_step(num_tokens, len(seq_lens), chunk_size)
+        self.assertEqual(plan.token_dest.shape, (num_tokens, ))
+        self.assertEqual(plan.chunk_seq_lens.shape, (k, len(seq_lens)))
+
+        eff = _effective_lens(seq_lens, num_tokens)
+        total = sum(eff)
+        dest = np.asarray(plan.token_dest)
+        csl = np.asarray(plan.chunk_seq_lens)
+        n_active = int(plan.num_active_chunks)
+
+        # Worst-case chunk count holds and active chunks are contiguous.
+        self.assertLessEqual(n_active, k)
+        for c in range(k):
+            chunk_total = int(csl[c].sum())
+            self.assertLessEqual(chunk_total, chunk_size)
+            if c < n_active:
+                self.assertGreater(chunk_total, 0)
+            else:
+                self.assertEqual(chunk_total, 0)
+
+        # Every non-zero request lives in exactly one chunk, unsplit, in order.
+        seen_chunks = []
+        off = 0
+        for r, n in enumerate(eff):
+            if n == 0:
+                self.assertTrue(np.all(csl[:, r] == 0))
+                continue
+            owners = np.where(csl[:, r] > 0)[0]
+            self.assertEqual(len(owners), 1)
+            c = int(owners[0])
+            self.assertEqual(int(csl[c, r]), n)
+            if seen_chunks:
+                self.assertGreaterEqual(c, seen_chunks[-1])
+            seen_chunks.append(c)
+            # Token destinations for request r are contiguous inside chunk c
+            # starting at the prefix sum of earlier slots in chunk c.
+            chunk_off = int(csl[c, :r].sum())
+            expected_dest = c * chunk_size + chunk_off + np.arange(n)
+            np.testing.assert_array_equal(dest[off:off + n], expected_dest)
+            off += n
+
+        # Padding tokens get the out-of-bounds sentinel k * chunk_size.
+        self.assertTrue(np.all(dest[total:] == k * chunk_size))
+
+        # Scatter -> identity -> gather preserves exact token order.
+        if k > 0:
+            x = jnp.arange(num_tokens * 4, dtype=jnp.float32).reshape(
+                num_tokens, 4) + 1.0
+            flat = jnp.zeros((k * chunk_size, 4), jnp.float32).at[
+                plan.token_dest].set(x, mode="drop")
+            gathered = flat.at[plan.token_dest].get(mode="fill",
+                                                    fill_value=0.0)
+            np.testing.assert_array_equal(np.asarray(gathered[:total]),
+                                          np.asarray(x[:total]))
+            np.testing.assert_array_equal(np.asarray(gathered[total:]), 0.0)
+
+    @parameterized.parameters(
+        ([0, 0, 0, 0], 4096, 2048),
+        ([0, 100, 0, 200, 0], 512, 256),
+        ([2048, 0, 10, 0], 4096, 2048),
+        ([2048, 0, 0], 4096, 2048),
+        ([1024, 1024, 2048], 4096, 2048),
+        ([2048, 1025, 17, 1, 0, 0], 4096, 2048),
+        ([1025, 1025, 1025], 4096, 2048),  # tight worst case K=3
+        ([1025] * 15, 16384, 2048),  # tight worst case K=15
+        ([2048] * 8 + [0] * 8, 16384, 2048),  # 8 active, 7 empty chunks
+        ([129] * 7 + [0, 0], 1024, 256),  # tight worst case K=7 at C=256
+        ([40, 900, 7], 128, 256),  # sum(seq_lens) > T clipped at T
+        ([-5, 10, 0, 250, 20], 512, 256),  # negative length clamped to 0
+    )
+    def test_planner_cases(self, seq_lens, num_tokens, chunk_size):
+        self._assert_plan_valid(seq_lens, num_tokens, chunk_size)
+
+    def test_planner_randomized_stress(self):
+        rng = np.random.default_rng(12345)
+        for _ in range(80):
+            chunk_size = int(rng.choice([128, 256, 2048]))
+            mult = int(rng.choice([2, 3, 4, 8]))
+            num_tokens = chunk_size * mult
+            max_num_seqs = int(rng.integers(1, 32))
+            # Mix adversarial near-(chunk_size/2 + 1), full, tiny, and zero.
+            lens = []
+            rem = num_tokens
+            for _ in range(max_num_seqs):
+                if rem <= 0 or rng.random() < 0.2:
+                    lens.append(0)
+                    continue
+                mode = int(rng.integers(0, 4))
+                if mode == 0:
+                    n = min(rem, chunk_size // 2 + 1)
+                elif mode == 1:
+                    n = min(rem, chunk_size)
+                elif mode == 2:
+                    n = int(rng.integers(1, min(rem, 32) + 1))
+                else:
+                    n = int(rng.integers(1, min(rem, chunk_size) + 1))
+                lens.append(n)
+                rem -= n
+            self._assert_plan_valid(lens, num_tokens, chunk_size)
+
+    def test_planner_rejects_oversized_request(self):
+        with self.assertRaisesRegex(ValueError, "Each request must be at most"):
+            chunked.plan_chunks(jnp.array([2049, 100], jnp.int32),
+                                4096,
+                                chunk_size=2048)
+        with self.assertRaisesRegex(ValueError, "Each request must be at most"):
+            chunked.plan_chunks(jnp.array([10, 257, 10], jnp.int32),
+                                512,
+                                chunk_size=256)
+
+    def test_per_request_reference_matches_packed_reference(self):
+        layers = _random_layers(seed=3, num_layers=2)
+        x = jax.random.normal(jax.random.key(5), (300, D), jnp.float32)
+        sl = jnp.array([129, 0, 17, 1, 100, 0], jnp.int32)
+        full = ref.reference_jina_bert_encoder(x,
+                                               sl,
+                                               layers,
+                                               alibi_slopes=SLOPES)
+        parts, off = [], 0
+        for n in _effective_lens(sl, 300):
+            if n > 0:
+                parts.append(
+                    ref.reference_jina_bert_encoder(x[off:off + n],
+                                                    jnp.array([n], jnp.int32),
+                                                    layers,
+                                                    alibi_slopes=SLOPES))
+                off += n
+        per_req = jnp.concatenate(parts, axis=0)
+        np.testing.assert_allclose(np.asarray(full[:off]),
+                                   np.asarray(per_req),
+                                   atol=2e-5)
 
 
 if __name__ == "__main__":

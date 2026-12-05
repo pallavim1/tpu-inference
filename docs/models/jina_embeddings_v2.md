@@ -89,15 +89,20 @@ pooler flag is needed — vLLM auto-detects mean pooling from the repo's
 sentence-transformers configuration.
 
 The encoder runs as one Pallas megakernel by default
-(`tpu_inference/kernels/jina_bert_megakernel/README.md`). It accepts at most
-2048 tokens per step, hence `--max-num-batched-tokens 2048`. Every speed-up
-has a switch; unset means the default:
+(`tpu_inference/kernels/jina_bert_megakernel/README.md`). Each prompt is
+capped at `--max-model-len 2048` (`MAX_TOKENS_PER_CALL = 2048`); larger
+`--max-num-batched-tokens` values (e.g. `4096`, `8192`, `16384`, `32768`) are
+supported automatically by chunking multi-request steps on request boundaries
+(`JINA_BERT_MEGAKERNEL_CHUNKING=1`). Smaller budgets keep inline latency low;
+larger budgets increase batched/offline throughput. Every speed-up has a
+switch; unset means the default:
 
 | Environment variable             | Default   | `0` / other value                                        |
 | -------------------------------- | --------- | -------------------------------------------------------- |
 | `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0`: per-layer XLA path                                  |
 | `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | `highest`: full-fp32 matmuls (default: bf16 MXU operands, fp32 accumulation, as the XLA path) |
 | `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1`: the first megakernel                               |
+| `JINA_BERT_MEGAKERNEL_CHUNKING`  | `1`       | `0`: disable multi-chunk steps (raises on `T > 2048`)    |
 | `TPU_POOLING_FAST_PATH`          | `1`       | `0`: vLLM's pooler under torchax's dispatch modes, and sampling metadata built every step (the previous behaviour) |
 | `JINA_BERT_DEVICE_POOLING`       | `1`       | `0`: copy `[num_tokens, 512]` to host and run mean pooling in CPU torch |
 | `JINA_BERT_FUSED_POOLING`        | `1`       | `0`: run device mean pooling as a separate XLA dispatch after the forward pass |
@@ -187,10 +192,12 @@ trace for the breakdown.
 
 ## Known limitations / follow-ups
 
-- At most 2048 tokens per step (so `max_model_len` <= 2048): the megakernel
-  keeps the whole step in VMEM and raises on longer steps, and the per-layer
-  path's dense ALiBi bias tensor is O(heads × T²). The full 8192 context
-  needs a different kernel design.
+- At most 2048 tokens per prompt (`--max-model-len <= 2048`): each megakernel
+  call holds up to 2048 tokens in VMEM, and larger `--max-num-batched-tokens`
+  steps are split on request boundaries across chunks (bounded only by HBM).
+  Single prompts longer than 2048 tokens (up to the model's 8192 context) fall
+  back to the per-layer XLA path, whose dense ALiBi bias tensor is
+  O(heads × T²).
 - float32 only (validated); bf16 pending validation against the fp32 baseline.
 - TP=1 (model is ~33M params); slopes already shard with heads for TP > 1.
 - The sitecustomize hook is a workaround; an upstream vLLM registration hook

@@ -65,16 +65,25 @@ def _shim_transformers_onnx_module():
 class MockVllmConfig:
     """A mock VllmConfig sufficient for testing the JinaBert model."""
 
-    def __init__(self, model: str):
-        self.model_config = ModelConfig(model,
-                                        runner="pooling",
-                                        trust_remote_code=True)
+    def __init__(self,
+                 model: str,
+                 *,
+                 max_model_len: int | None = None,
+                 max_num_batched_tokens: int | None = None):
+        kwargs = dict(runner="pooling", trust_remote_code=True)
+        if max_model_len is not None:
+            kwargs["max_model_len"] = max_model_len
+        self.model_config = ModelConfig(model, **kwargs)
         self.model_config.dtype = jnp.float32
         self.load_config = MagicMock()
         self.load_config.download_dir = None
         self.cache_config = MagicMock(cache_dtype="auto")
         self.quant_config = None
         self.parallel_config = None
+        self.scheduler_config = (
+            types.SimpleNamespace(
+                max_num_batched_tokens=max_num_batched_tokens)
+            if max_num_batched_tokens is not None else None)
 
 
 @pytest.fixture(scope="module")

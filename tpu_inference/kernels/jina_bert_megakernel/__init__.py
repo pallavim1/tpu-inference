@@ -13,22 +13,31 @@
 # limitations under the License.
 """JinaBert v2 encoder megakernel (see README.md)."""
 
+from tpu_inference.kernels.jina_bert_megakernel.chunked import (
+    ChunkPlan, jina_bert_encoder_megakernel_chunked, num_chunks_for_step,
+    plan_chunks)
 from tpu_inference.kernels.jina_bert_megakernel.kernel import (
-    DEFAULT_KERNEL_VERSION, KERNEL_VERSIONS, MAX_TOKENS, PRECISIONS,
-    JinaBertPackedWeights, estimate_vmem_bytes, jina_bert_encoder_megakernel,
-    mxu_dtype_for, pack_jina_bert_weights, resolve_kernel_version,
-    unsupported_geometry_reason, unsupported_vmem_reason)
+    DEFAULT_KERNEL_VERSION, KERNEL_VERSIONS, MAX_TOKENS, MAX_TOKENS_PER_CALL,
+    PRECISIONS, JinaBertPackedWeights, estimate_vmem_bytes,
+    jina_bert_encoder_megakernel, mxu_dtype_for, pack_jina_bert_weights,
+    resolve_kernel_version, unsupported_geometry_reason,
+    unsupported_vmem_reason)
 
 __all__ = [
     "DEFAULT_KERNEL_VERSION",
     "KERNEL_VERSIONS",
     "MAX_TOKENS",
+    "MAX_TOKENS_PER_CALL",
     "PRECISIONS",
+    "ChunkPlan",
     "JinaBertPackedWeights",
     "estimate_vmem_bytes",
     "jina_bert_encoder_megakernel",
+    "jina_bert_encoder_megakernel_chunked",
     "mxu_dtype_for",
+    "num_chunks_for_step",
     "pack_jina_bert_weights",
+    "plan_chunks",
     "resolve_kernel_version",
     "unsupported_geometry_reason",
     "unsupported_vmem_reason",

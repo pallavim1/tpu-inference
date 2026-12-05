@@ -11,6 +11,7 @@ uses it by default; embeddings and mean pooling stay outside the kernel.
 | `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0` selects the per-layer path |
 | `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | matmul precision, see below    |
 | `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1` selects the first kernel  |
+| `JINA_BERT_MEGAKERNEL_CHUNKING`  | `1`       | `0` restores the 2048-token-per-step cap |
 
 The per-layer path (XLA matmuls and the encoder flash-attention kernel) is
 kept unchanged. The model also falls back to it, with a warning, where the
@@ -130,16 +131,42 @@ or 20 MiB in v1; v2 adds 30 MiB of float32 ALiBi bias tables (8 heads x 15
 tile offsets x 256 x 256). The kernel asks Mosaic for
 `min(need + 32 MiB, 85% of VMEM)`, which is within v6e's 128 MiB.
 
+## Chunked multi-request steps (`chunked.py`)
+
+A single megakernel call holds the residual stream in VMEM and caps tokens per
+call at `MAX_TOKENS_PER_CALL = 2048`. Because encoder requests in a step never
+attend to each other, steps with `T > 2048` tokens (when every request is at
+most 2048 tokens, enforced by `--max-model-len <= 2048`) are split on request
+boundaries by `jina_bert_encoder_megakernel_chunked`:
+
+- `plan_chunks` packs non-zero requests greedily in arrival order into chunks
+  of at most 2048 tokens without splitting any request, using a static
+  worst-case chunk count `K = min(max_num_seqs, 2 * ceil(T / 2048) - 1)`
+  (e.g. `K = 15` at `T = 16384`).
+- Tokens are scattered into `[K, 2048, D]`, the unchanged single-call
+  megakernel runs once per active chunk (`lax.fori_loop` skips empty chunks),
+  and outputs are gathered back into `[T, D]` in original token order.
+- Steps with `T <= 2048` take the single-call path directly with zero scatter
+  overhead. Every chunk call keeps the same VMEM footprint as a 2048-token
+  step, so `--max-num-batched-tokens` is bounded only by HBM.
+- Set `JINA_BERT_MEGAKERNEL_CHUNKING=0` to disable chunking and restore the
+  single-call `<= 2048` tokens-per-step error.
+
 ## Known limits
 
-- **At most 2048 tokens per step.** Longer steps raise `ValueError` at trace
-  time. Serve with `--max-num-batched-tokens 2048` (and
-  `--max-model-len <= 2048`).
+- **At most 2048 tokens per prompt (`--max-model-len <= 2048`), and at most
+  2048 tokens per single megakernel call (`MAX_TOKENS_PER_CALL`).** Larger
+  multi-request steps (`--max-num-batched-tokens > 2048`) run through the
+  chunked megakernel (`JINA_BERT_MEGAKERNEL_CHUNKING=1`, default). If
+  `JINA_BERT_MEGAKERNEL_CHUNKING=0`, steps with `T > 2048` raise `ValueError`
+  at trace time.
 - **Where the model falls back to the per-layer path**, with a warning:
   - a mesh with more than one device (the kernel is single-chip, TP=1);
   - a model dtype other than float32;
   - head geometries other than an even number of 64-wide heads, or an
     intermediate size that is not a multiple of 512;
+  - `max_model_len > 2048` with `max_num_batched_tokens > 2048` (chunking
+    requires every prompt to fit in a 2048-token chunk);
   - models whose buffers would not fit VMEM at 2048 tokens.
 - If v2's buffers do not fit VMEM but v1's do, the model uses v1 (with a
   warning).
@@ -149,12 +176,14 @@ tile offsets x 256 x 256). The kernel asks Mosaic for
 ## Tests
 
 - `tests/kernels/jina_bert_megakernel_test.py`: kernel vs the dense
-  reference for both kernel versions, input validation, tile metadata,
-  packing, VMEM. Small cases also run on CPU in the Pallas interpreter.
+  reference for both kernel versions, chunk planner unit tests, chunked
+  megakernel numerics (small `chunk_size=256` on CPU interpreter and packed
+  4K/8K/16K steps on TPU), input validation, tile metadata, packing, VMEM.
 - `tests/models/jax/test_jina_bert_megakernel.py`: megakernel vs the
   per-layer path on the real checkpoint, with the same weights and inputs,
   for both kernel versions and both precisions. It covers single sequences
-  of 1 to 2048 tokens and packed steps, and reports max abs error and min
-  per-token and pooled cosine (TPU only).
+  of 1 to 2048 tokens, packed steps, and chunked multi-request steps
+  (`4x2048`, `8x2048`, mixed lengths), and reports max abs error and min
+  per-token and pooled cosine (TPU only, plus CPU config fallback tests).
 - `tests/models/jax/test_jina_bert.py`: ONNX parity. It now runs through the
   megakernel by default.

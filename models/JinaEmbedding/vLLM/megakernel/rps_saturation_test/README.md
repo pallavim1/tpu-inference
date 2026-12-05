@@ -71,10 +71,12 @@ cd /workspace/tpu-inference/models/JinaEmbedding/vLLM/megakernel/rps_saturation_
 bash start_server.sh
 ```
 
-`start_server.sh` automatically sets:
+`start_server.sh` defaults to (override any of these via environment variables before running):
 - `USE_JINA_BERT_MEGAKERNEL=1`
 - `JINA_BERT_MEGAKERNEL_VERSION=v2`
 - `JINA_BERT_MEGAKERNEL_PRECISION=default`
+- `JINA_BERT_MEGAKERNEL_CHUNKING=1` (enables chunked megakernel execution when `MAX_NUM_BATCHED_TOKENS > 2048` with `MAX_MODEL_LEN <= 2048`)
+- `MAX_MODEL_LEN=2048`, `MAX_NUM_BATCHED_TOKENS=2048` (e.g. set `MAX_NUM_BATCHED_TOKENS=16384` to batch up to eight 2,048-token prompts per step)
 - `TPU_POOLING_FAST_PATH=1`
 - `JINA_BERT_DEVICE_POOLING=1`
 - `JINA_BERT_FUSED_POOLING=1`

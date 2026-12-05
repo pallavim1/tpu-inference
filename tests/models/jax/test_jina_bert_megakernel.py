@@ -38,7 +38,7 @@ from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
 from tests.models.jax.test_jina_bert import (MODEL_ID, MockVllmConfig,
                                              _shim_transformers_onnx_module)
-from tpu_inference.kernels.jina_bert_megakernel import (MAX_TOKENS,
+from tpu_inference.kernels.jina_bert_megakernel import (MAX_TOKENS_PER_CALL,
                                                         mxu_dtype_for)
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
 from tpu_inference.models.jax.jina_bert import (JinaBertForMaskedLM,
@@ -61,6 +61,11 @@ CASES = [
     ("len1009_len1000", [1009, 1000], None),
     ("short_seqs", [7, 33, 128, 1, 250, 64, 3, 19], None),
     ("trailing_padding", [300, 5, 150], 2048),
+    # Multi-chunk steps (T > MAX_TOKENS_PER_CALL, each request <= 2048).
+    ("chunked_4k_mixed", [2048, 1025, 17, 1], 4096),
+    ("chunked_4x2048", [2048] * 4, 8192),
+    ("chunked_8k_mixed", [2048, 1025, 1025, 513, 17, 1], 8192),
+    ("chunked_8x2048", [2048] * 8, 16384),
 ]
 
 _REPORT = []
@@ -140,11 +145,13 @@ def _build_model(vllm_config,
                  *,
                  use_megakernel,
                  precision="default",
-                 version="v2"):
+                 version="v2",
+                 chunking=True):
     with pytest.MonkeyPatch.context() as mp, jax.set_mesh(mesh):
         mp.setenv("USE_JINA_BERT_MEGAKERNEL", "1" if use_megakernel else "0")
         mp.setenv("JINA_BERT_MEGAKERNEL_PRECISION", precision)
         mp.setenv("JINA_BERT_MEGAKERNEL_VERSION", version)
+        mp.setenv("JINA_BERT_MEGAKERNEL_CHUNKING", "1" if chunking else "0")
         return JinaBertForMaskedLM(vllm_config, jax.random.PRNGKey(0), mesh)
 
 
@@ -166,7 +173,7 @@ def jina_vllm_config():
     from tpu_inference.models.vllm.experimental import register_models
     register_models()
     try:
-        return MockVllmConfig(MODEL_ID)
+        return MockVllmConfig(MODEL_ID, max_model_len=MAX_TOKENS_PER_CALL)
     except Exception as e:  # e.g. no network to fetch the HF config
         pytest.skip(f"Could not build ModelConfig for {MODEL_ID}: {e}")
 
@@ -180,7 +187,7 @@ MODEL_PARAMS = [("default", "v2"), ("highest", "v2"), ("default", "v1"),
 @pytest.fixture(scope="module",
                 params=MODEL_PARAMS,
                 ids=[f"{p}-{v}" for p, v in MODEL_PARAMS])
-def loaded_model(request, jina_vllm_config, jina_mesh):
+def loaded_model(request, jina_mesh, jina_vllm_config):
     precision, version = request.param
     model = _build_model(jina_vllm_config,
                          jina_mesh,
@@ -189,6 +196,7 @@ def loaded_model(request, jina_vllm_config, jina_mesh):
                          version=version)
     encoder = model.model.encoder
     assert encoder.use_megakernel
+    assert encoder.megakernel_chunking
     assert encoder.megakernel_precision == precision
     assert encoder.megakernel_version == version
     with jax.set_mesh(jina_mesh), set_current_vllm_config(jina_vllm_config):
@@ -243,15 +251,28 @@ def test_megakernel_matches_xla_path(loaded_model, name, seq_lens, num_tokens,
     assert pooled_cos > MIN_POOLED_COS
 
 
-def test_rejects_more_than_max_tokens(loaded_model):
+def test_rejects_oversized_request_and_chunking_off(loaded_model):
     hf_config = loaded_model.vllm_config.model_config.hf_config
-    input_ids, metadata = _make_step([MAX_TOKENS + 1], MAX_TOKENS + 1,
+    # Even with chunking on, a single request longer than 2048 tokens raises.
+    input_ids, metadata = _make_step([MAX_TOKENS_PER_CALL + 1],
+                                     MAX_TOKENS_PER_CALL + 1,
                                      hf_config.vocab_size)
-    with pytest.raises(ValueError, match="at most 2048 tokens"):
+    with pytest.raises(ValueError, match="Each request must be at most 2048"):
         _hidden(loaded_model, input_ids, metadata)
 
+    # With chunking off, any step > 2048 tokens raises the single-call error.
+    encoder = loaded_model.model.encoder
+    prev = encoder.megakernel_chunking
+    encoder.megakernel_chunking = False
+    try:
+        ids_2x, md_2x = _make_step([2048, 2048], 4096, hf_config.vocab_size)
+        with pytest.raises(ValueError, match="at most 2048 tokens"):
+            _hidden(loaded_model, ids_2x, md_2x)
+    finally:
+        encoder.megakernel_chunking = prev
 
-def test_unpacked_weights_fallback(jina_vllm_config, jina_mesh):
+
+def test_unpacked_weights_fallback(jina_mesh, jina_vllm_config):
     # Without JinaBertForMaskedLM.load_weights (e.g. --load-format dummy) the
     # megakernel packs the weights inside the step instead.
     model = _build_model(jina_vllm_config, jina_mesh, use_megakernel=True)
@@ -267,7 +288,7 @@ def test_unpacked_weights_fallback(jina_vllm_config, jina_mesh):
     assert pooled_cos > MIN_POOLED_COS
 
 
-def test_switch_off_selects_xla_path(jina_vllm_config, jina_mesh):
+def test_switch_off_selects_xla_path(jina_mesh, jina_vllm_config):
     model = _build_model(jina_vllm_config, jina_mesh, use_megakernel=False)
     encoder = model.model.encoder
     assert not encoder.use_megakernel
@@ -275,16 +296,81 @@ def test_switch_off_selects_xla_path(jina_vllm_config, jina_mesh):
     assert getattr(encoder, "megakernel_wqkv", None) is None
 
 
-def test_unsupported_configs_fall_back(jina_vllm_config, jina_mesh):
+def test_unsupported_configs_fall_back(jina_mesh, jina_vllm_config):
     hf_config = jina_vllm_config.model_config.hf_config
     assert _megakernel_unsupported_reason(hf_config, jnp.float32, jina_mesh,
                                           "default") is None
     for precision in ("default", "highest"):
         for version in ("v1", "v2"):
-            assert _megakernel_unsupported_reason(hf_config, jnp.float32,
-                                                  jina_mesh, precision,
-                                                  version) is None
+            assert _megakernel_unsupported_reason(
+                hf_config,
+                jnp.float32,
+                jina_mesh,
+                precision,
+                version,
+                max_model_len=MAX_TOKENS_PER_CALL,
+                max_num_batched_tokens=16384) is None
     assert "single chip" in _megakernel_unsupported_reason(
         hf_config, jnp.float32, types.SimpleNamespace(size=4), "default")
     assert "float32" in _megakernel_unsupported_reason(hf_config, jnp.bfloat16,
                                                        jina_mesh, "default")
+    assert "max_model_len" in _megakernel_unsupported_reason(
+        hf_config,
+        jnp.float32,
+        jina_mesh,
+        "default",
+        max_model_len=4096,
+        max_num_batched_tokens=8192,
+        chunking=True)
+
+
+def test_chunking_config_plumbing_cpu():
+    """Verifies JinaBertModel/Encoder chunking config & XLA fallback on CPU."""
+    hf_config = types.SimpleNamespace(
+        vocab_size=128,
+        type_vocab_size=2,
+        hidden_size=512,
+        num_attention_heads=8,
+        intermediate_size=2048,
+        num_hidden_layers=4,
+        layer_norm_eps=1e-12,
+        feed_forward_type="geglu",
+    )
+    devices = np.array(jax.local_devices()[:1]).reshape((1, 1, 1, 1))
+    mesh = Mesh(devices, axis_names=("data", "attn_dp", "expert", "model"))
+
+    def _dummy_vllm_config(max_model_len, max_num_batched_tokens):
+        return types.SimpleNamespace(
+            model_config=types.SimpleNamespace(
+                hf_config=hf_config,
+                dtype=jnp.float32,
+                max_model_len=max_model_len,
+            ),
+            scheduler_config=(types.SimpleNamespace(
+                max_num_batched_tokens=max_num_batched_tokens) if
+                              max_num_batched_tokens is not None else None),
+        )
+
+    # max_model_len <= 2048 with large max_num_batched_tokens enables chunking.
+    m_ok = _build_model(_dummy_vllm_config(2048, 16384),
+                        mesh,
+                        use_megakernel=True,
+                        chunking=True)
+    assert m_ok.model.encoder.use_megakernel is True
+    assert m_ok.model.encoder.megakernel_chunking is True
+
+    # max_model_len > 2048 with max_num_batched_tokens > 2048 falls back to XLA.
+    m_fb = _build_model(_dummy_vllm_config(4096, 16384),
+                        mesh,
+                        use_megakernel=True,
+                        chunking=True)
+    assert m_fb.model.encoder.use_megakernel is False
+    assert m_fb.model.encoder.megakernel_chunking is False
+
+    # JINA_BERT_MEGAKERNEL_CHUNKING=0 restores the single-call behavior.
+    m_off = _build_model(_dummy_vllm_config(2048, 16384),
+                         mesh,
+                         use_megakernel=True,
+                         chunking=False)
+    assert m_off.model.encoder.use_megakernel is True
+    assert m_off.model.encoder.megakernel_chunking is False
